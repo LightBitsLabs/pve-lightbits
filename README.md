@@ -347,6 +347,35 @@ Do not change `lb_owner_id` or `lb_project` on an entry that already has disks: 
 
 **Security note:** as added above, the storage entry does not verify the cluster's TLS certificate (verification is off by default in this release, see the next section). Pinning the cluster certificate is one more `pvesm set` line and is the recommended follow-up for any entry that carries a production JWT.
 
+#### Lightbits ICM as the API endpoint (Tech Preview)
+
+> **Tech Preview.** Not for production use. Behaviour and options may change.
+
+`lb_api_host` can name Lightbits ICM instead of a cluster. ICM serves the volume and snapshot API for every cluster attached to it and decides which cluster each new disk is created on, so the disks of one storage entry are spread over the attached clusters. The plugin asks ICM which cluster holds a volume and connects this host to that cluster for it; the NVMe side needs no configuration:
+
+```bash
+pvesm add lightbits lb-icm \
+  --lb_api_host <icm-address>:443 \
+  --lb_jwt "$(cat /root/icm.jwt)" \
+  --lb_fingerprint <SHA-256 fingerprint of the ICM certificate> \
+  --lb_owner_id <name of this Proxmox cluster> \
+  --shared 1 --content images
+```
+
+- **Token**: `lb_jwt` is an ICM token (from `POST /api/v2/icmlogin`, or `icmcli`), not a cluster token; ICM refuses cluster tokens. Nothing renews it: once it has fewer than 30 days left, every VM start logs a warning in its task log. Replace it with `pvesm set <storeid> --lb_jwt <token>`.
+- **`lb_nvme_host` and `lb_subsys_nqn`** are not needed and are ignored for volumes created through ICM. Each Proxmox node needs data-network access to every attached cluster (discovery port 8009 and the NVMe/TCP port).
+- **Project**: ICM serves one project. Leave `lb_project` unset (`default`).
+- **Replicas**: `lb_replica_count` applies to whichever cluster ICM picks, so it must be valid on all of them.
+
+Known limitations through ICM:
+
+- **No capacity figures.** ICM does not report capacity, so the storage shows as active with 0 total, used and available. Disks can be created regardless.
+- **No snapshot rollback.** ICM does not serve volume rollback. `qm rollback` is refused before the VM is stopped, with nothing changed. Snapshot create and delete work.
+- **No control over placement.** ICM picks the cluster for each new disk; a storage entry cannot be pinned to one cluster.
+- **One project.** Storage entries on other Lightbits projects cannot be used through ICM.
+- **Idle connections after a `discovery-client` restart.** `discovery-client` reconnects every cluster it remembers when it restarts, including one this node has no active disk on. The plugin drops a cluster's connection when the last disk on it is detached, so such a connection stays until a disk of that cluster is attached and detached on the node, or `nvme disconnect -n <subsystem NQN>` is run. It does not affect which device a disk is given.
+- **Second storage entry on the same ICM**: the check that refuses two entries sharing volumes recognises a shared API endpoint only; ICM has no cluster identity to compare.
+
 #### TLS verification for the API connection
 
 The plugin talks to the LightOS cluster API over HTTPS. Certificate verification is **off by default**, because a LightOS cluster serves its API with a certificate issued by its own per-cluster CA, and enabling verification unconditionally would break existing storage entries.
@@ -704,6 +733,8 @@ Also verify the API endpoint is correct (it must include the port):
 pvesm config lb-storage | grep lb_api_host
 ```
 
+A storage whose `lb_api_host` is Lightbits ICM (Tech Preview) is active with 0 capacity by design: ICM does not report capacity.
+
 If the journal shows `GET /api/v2/cluster failed ... 403`, the JWT is scoped to a project. The plugin reads the cluster's capacity and subsystem NQN from `/api/v2/cluster`, which needs a cluster-level token, so the storage shows inactive with a project-scoped token. Use a cluster-admin token (`/etc/lbcli/lbcli.yaml` on the management node).
 
 ---
@@ -752,6 +783,7 @@ Linux numbers NVMe namespaces sequentially (`nvme0n1`, `nvme0n2`, ...) regardles
 - **No linked clones from templates**: a VM can be converted to a template, but its disks stay ordinary Lightbits volumes, so clones of it are full clones (`qm clone <template> <newid> --full`, or *Full Clone* mode in the GUI), each an independent copy of the template's disks. Linked clones, which share the template's base volume, are not supported.
 - **TLS verification off by default**: the API connection does not verify the cluster's certificate unless `lb_fingerprint` or `lb_ssl_verify` is set (see "TLS verification for the API connection"), because a LightOS cluster presents a certificate from its own cluster CA. Pinning the fingerprint is a one-line change per storage.
 - **Cluster-level JWT required**: a token scoped to a single project cannot read `/api/v2/cluster`, so the storage shows inactive (see [Storage shows 0 capacity / not active](#storage-shows-0-capacity--not-active)).
+- **Lightbits ICM as the API endpoint is a Tech Preview**: no capacity figures, no snapshot rollback, and ICM decides which cluster holds each disk (see "Lightbits ICM as the API endpoint (Tech Preview)").
 - **Bursts of allocations can hit the storage lock timeout**: Proxmox serializes volume allocation per storage behind a cluster-wide lock. Creating many disks at once (for example an infrastructure-as-code run creating dozens of VMs in parallel) can fail some of them with `got lock timeout`; retry those or limit the parallelism.
 - **Internet access used for the automatic `discovery-client` install**: `scripts/install.sh` fetches `discovery-client` from Lightbits' hosted package repository. Without internet access the installer warns and continues; install and start the `discovery-client` package manually before using the storage. A fully offline installation path is on the Roadmap below.
 

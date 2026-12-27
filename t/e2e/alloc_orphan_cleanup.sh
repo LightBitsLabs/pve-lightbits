@@ -237,7 +237,9 @@ else
     bad "allocation for VMID $VMID failed after the failed attempts"
 fi
 
-state="$(our_volumes | awk 'NR==1{print $2}')"
+# Look the new volume up by its own UUID: behind ICM the volumes deleted by the
+# cases above can still be listed as Deleting for a short while.
+state="$(our_volumes | awk -v u="${VOLID##*:vm-$VMID-}" '$1 == u {print $2}')"
 [ "$state" = "Available" ] \
     && ok "the volume is Available on the cluster" \
     || bad "the volume is in state '${state:-<missing>}', expected Available"
