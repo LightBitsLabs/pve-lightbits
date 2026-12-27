@@ -717,6 +717,13 @@ sub _subsys_nqn {
 our %ICM_PROBE;
 our $ICM_PROBE_TTL = 600;
 
+# The cached answer only (no API call): true when the endpoint is known to be ICM.
+sub _icm_cached {
+    my ($scfg) = @_;
+    my $hit = $ICM_PROBE{ $scfg->{lb_api_host} // '' };
+    return ($hit && $hit->[0] && $PROBE_CLOCK->() - $hit->[1] < $ICM_PROBE_TTL) ? 1 : 0;
+}
+
 sub _is_icm {
     my ($scfg) = @_;
     my $key = $scfg->{lb_api_host} // '';
@@ -2193,13 +2200,16 @@ sub _nqn_still_in_use {
     return 0;
 }
 
-# True if a volume symlink of this storeid still maps the given subsystem.
+# True if a volume symlink of this storeid still maps the given subsystem, or
+# may: a link whose subsystem cannot be read (its device is gone, as during a
+# connection loss) counts as a user, so the seed its recovery needs is kept.
 sub _storeid_maps_nqn {
     my ($storeid, $subsys_nqn) = @_;
     for my $l (glob("$SYMLINK_DIR/$storeid/*")) {
-        my $ns = _symlink_ns($l) or next;
-        my $nqn = _ns_subsysnqn($ns);
-        return 1 if defined $nqn && $nqn eq $subsys_nqn;
+        next unless -l $l;
+        my $ns  = _symlink_ns($l);
+        my $nqn = defined $ns ? _ns_subsysnqn($ns) : undef;
+        return 1 if !defined $nqn || $nqn eq $subsys_nqn;
     }
     return 0;
 }
@@ -2226,15 +2236,25 @@ sub deactivate_volume {
     # while that still exists: through ICM it differs per volume, and it needs
     # no API call. Without a link fall back to the storage entry's cluster;
     # through ICM there is none, and nothing left here to disconnect either.
+    # The link is trusted only while its device still is this volume: a stale
+    # link can point at a device name the kernel has since given to a
+    # namespace of an unrelated subsystem, which must not be disconnected.
     my $subsys_nqn;
     if (my $ns = _symlink_ns($link)) {
-        my $nqn = _ns_subsysnqn($ns);
-        $subsys_nqn = $1 if defined $nqn && $nqn =~ /^([A-Za-z0-9.:_-]+)$/;
+        my $want = eval { lc _vol_uuid($volname) };
+        my $have = _ns_uuid($ns);
+        if (!defined $want || !defined $have || $have eq $want) {
+            my $nqn = _ns_subsysnqn($ns);
+            $subsys_nqn = $1 if defined $nqn && $nqn =~ /^([A-Za-z0-9.:_-]+)$/;
+        }
     }
     if (!defined $subsys_nqn) {
-        $subsys_nqn = eval { _subsys_nqn($scfg) };
-        if (my $err = $@) {
-            die $err unless eval { _is_icm($scfg) };
+        # An endpoint already known to be ICM has no cluster of its own, even
+        # with lb_subsys_nqn set (it is ignored through ICM).
+        my $known_icm = _icm_cached($scfg);
+        $subsys_nqn = $known_icm ? undef : eval { _subsys_nqn($scfg) };
+        if ($known_icm or my $err = $@) {
+            die $err unless $known_icm || eval { _is_icm($scfg) };
             unlink $link if -l $link;
             _remove_dsc_conf($storeid) unless _storeid_still_in_use($storeid);
             return 1;

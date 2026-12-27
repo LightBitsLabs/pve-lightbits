@@ -31,6 +31,15 @@
 #
 # VMID, VMID+1 and VMID+2 are used and must not exist. Without PEER (default:
 # the first other node of the Proxmox cluster) the migration steps are skipped.
+#
+# The storage must be idle on this node (no active disk of another VM): the
+# release checks expect its seed, links and connections to be the test's own.
+# The test writes to the raw devices of the disks it creates, and only after
+# their mapping has been verified.
+#
+# The script's own API requests (curl -k) do not verify the certificate,
+# whatever lb_fingerprint / lb_ssl_verify / lb_ca_file the storage entry
+# sets; like the other t/e2e scripts, it is meant for a lab network.
 
 set -u
 STORAGE="${STORAGE:-lb-storage}"
@@ -75,11 +84,16 @@ NCONN="$(printf '%s' "$CLUSTERS_JSON" | jget 'sum(1 for c in d["clusters"] if c[
 for v in $VMID $VM2 $VM3; do
     qm config "$v" >/dev/null 2>&1 && { echo "ABORT: VMID $v already exists." >&2; exit 1; }
 done
+[ -z "$(ls "/dev/lightbits/$STORAGE/" 2>/dev/null)" ] \
+    || { echo "ABORT: storage '$STORAGE' has active disks on this node; this test needs it idle." >&2; exit 1; }
 
 cluster_nqn() { printf '%s' "$CLUSTERS_JSON" | jget "[c['subsystemNqn'] for c in d['clusters'] if c['id']=='$1'][0]"; }
 vol_cluster() { api GET "/api/v2/volumes/$1?projectName=$PROJECT" | jget 'd.get("clusterId","")'; }
 vol_size()    { api GET "/api/v2/volumes/$1?projectName=$PROJECT" | jget 'd.get("size","")'; }
-disk_uuid()   { qm config "$1" 2>/dev/null | awk -v k="$2:" -v s="$STORAGE" '$1==k { if (match($2, /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/)) print substr($2, RSTART, RLENGTH) }'; }
+disk_uuid()   {   # UUID at the end of the volume name (the storage id may hold one too)
+    qm config "$1" 2>/dev/null | awk -v k="$2:" '$1==k { v=$2; sub(/,.*$/, "", v); sub(/^[^:]*:/, "", v)
+        if (match(v, /[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/)) print substr(v, RSTART, RLENGTH) }'
+}
 vm_disks()    { qm config "$1" 2>/dev/null | awk -v s="$STORAGE:vm-" '$1 ~ /^scsi[0-9]+:$/ && index($2, s)==1 { sub(":", "", $1); print $1 }'; }
 link_of()     { echo "/dev/lightbits/$STORAGE/$1"; }
 SEED="/etc/discovery-client/discovery.d/lightbits-$STORAGE.conf"
@@ -115,7 +129,15 @@ check_map() {   # <node> <uuid> <label>
     nqn="$(cluster_nqn "$(vol_cluster "$2")")"
     if out="$(map_check_cmd "$2" "$nqn" | on "$1" 2>&1)"; then ok "$3"; else bad "$3: $out"; fi
 }
-md5_cmd() { echo "dd if=/dev/lightbits/$STORAGE/$1 bs=1M count=4 iflag=direct 2>/dev/null | md5sum | cut -d' ' -f1"; }
+# Prints the checksum of the first 4 MiB, or nothing (and fails) if the read fails or is short.
+md5_cmd() {
+    cat <<EOS
+set -o pipefail
+t=\$(mktemp) || exit 1
+dd if=/dev/lightbits/$STORAGE/$1 of=\$t bs=1M count=4 iflag=direct 2>/dev/null && [ "\$(stat -c %s \$t)" = 4194304 ] && md5sum < \$t | cut -d' ' -f1
+r=\$?; rm -f \$t; exit \$r
+EOS
+}
 dev_md5() { md5_cmd "$2" | on "$1"; }
 
 VMS_CREATED=""
@@ -166,6 +188,11 @@ if [ "$(seed_nqns | tr '\n' ' ')" = "$(printf '%s\n%s\n' "$N1" "$N2" | sort -u |
 else bad "discovery-client seed lists: $(seed_nqns | tr '\n' ' ')"; fi
 
 echo "== 4. data =="
+# Raw writes follow: never write through a link that is not proven to be the test's own disk.
+for u in "$U1" "$U2"; do
+    map_check_cmd "$u" "$(cluster_nqn "$(vol_cluster "$u")")" | on "$LOCAL" >/dev/null 2>&1 \
+        || { echo "ABORT: mapping of $u not verified; not writing to its device." >&2; exit 1; }
+done
 for u in "$U1" "$U2"; do dd if=/dev/urandom of="$(link_of "$u")" bs=1M count=4 oflag=direct 2>/dev/null; done
 M1="$(dev_md5 "$LOCAL" "$U1")"; M2="$(dev_md5 "$LOCAL" "$U2")"
 if [ -n "$M1" ] && [ -n "$M2" ] && [ "$M1" != "$M2" ]; then ok "distinct data written to both disks"; else bad "could not write distinct data"; fi
@@ -218,8 +245,8 @@ else
 fi
 
 echo "== 9. full clone of a running VM =="
+VMS_CREATED="$VMID $VM2 $VM3"   # before the clone, so an interrupted clone is cleaned up too
 if qm clone "$VM2" "$VM3" --full 1 --storage "$STORAGE" --name lb-icm-e2e-clone >/dev/null 2>&1; then
-    VMS_CREATED="$VMID $VM2 $VM3"
     UC="$(disk_uuid "$VM3" "$K2")"
     if qm start "$VM3" >/dev/null 2>&1; then ok "clone starts"; else bad "clone did not start"; fi
     check_map "$LOCAL" "$UC" "clone disk maps to its own volume (cluster $(vol_cluster "$UC"))"
@@ -249,14 +276,24 @@ if [ -n "$PEER" ]; then
 fi
 
 echo "== 12. destroy =="
-for v in $VMS_CREATED; do qm stop "$v" >/dev/null 2>&1; qm destroy "$v" --purge 1 >/dev/null 2>&1 || bad "qm destroy $v failed"; done
-VMS_CREATED=""
-left=""
-for _ in $(seq 1 12); do
-    left="$(api GET "/api/v2/volumes?projectName=$PROJECT" | jget "' '.join(v['name'] for v in d.get('volumes',[]) if v['name'].startswith(('vm-$VMID-','vm-$VM2-','vm-$VM3-')) and v.get('state') not in ('Deleting','Deleted'))")"
-    [ -z "$left" ] && break; sleep 5
+keep=""   # a VM that could not be destroyed stays registered for the exit cleanup
+for v in $VMS_CREATED; do
+    qm config "$v" >/dev/null 2>&1 || continue   # never created (clone failed)
+    qm stop "$v" >/dev/null 2>&1
+    qm destroy "$v" --purge 1 >/dev/null 2>&1 || { bad "qm destroy $v failed"; keep="$keep $v"; }
 done
-[ -z "$left" ] && ok "no volume left on either cluster" || bad "volumes left: $left"
+VMS_CREATED="$keep"
+left="?"; listed=0
+for _ in $(seq 1 12); do
+    if vols="$(api GET "/api/v2/volumes?projectName=$PROJECT")" \
+        && left="$(printf '%s' "$vols" | jget "' '.join(v['name'] for v in d['volumes'] if v['name'].startswith(('vm-$VMID-','vm-$VM2-','vm-$VM3-')) and v.get('state') not in ('Deleting','Deleted'))" 2>/dev/null)"; then
+        listed=1; [ -z "$left" ] && break
+    else listed=0; fi
+    sleep 5
+done
+if [ "$listed" -ne 1 ]; then bad "could not list the volumes through ICM"
+elif [ -z "$left" ]; then ok "no volume left on either cluster"
+else bad "volumes left: $left"; fi
 [ -z "$(ls "/dev/lightbits/$STORAGE/" 2>/dev/null)" ] && ok "no device link left" || bad "links left: $(ls "/dev/lightbits/$STORAGE/" | tr '\n' ' ')"
 [ ! -f "$SEED" ] && ok "discovery-client seed removed" || bad "seed still present: $(cat "$SEED")"
 for n in "$N1" "$N2"; do
