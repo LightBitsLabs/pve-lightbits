@@ -1771,6 +1771,12 @@ sub list_images {
         # (see _is_owned_volume).
         next unless _is_owned_volume($vol, $owner_id);
 
+        # A volume on its way out is no longer an image. A cluster drops it
+        # from the listing within moments; ICM keeps showing it as Deleting
+        # until its next refresh (about 30 s), during which Proxmox would
+        # still offer it, for example as an "unused disk" after a rescan.
+        next if ($vol->{state} // '') =~ /^(Deleting|Deleted)$/i;
+
         # Owner VM id: prefer the label, else parse the Lightbits name. Volumes
         # with no owner use 0 so PVE never indexes its VM list with an undef key.
         my $owner = 0;

@@ -199,4 +199,18 @@ is( $nqn, 'nqn.entry', 'empty clusterId counts as none (NQN read from the cluste
     is( $days->(join '.', 'a', encode_base64url('{"sub":"x"}'), 'c'), undef, 'no exp claim: unknown' );
 }
 
+# ── a volume being deleted is not listed ───────────────────────────────────────
+{
+    no warnings 'redefine';
+    local *PVE::Storage::Custom::LightbitsPlugin::_with_jwt = sub { $_[0] };
+    my @lbl = ( { key => 'pveVmid', value => '100' }, { key => 'pveNode', value => 'node-a' } );
+    %reply = ( qr{/api/v2/volumes\?} => { volumes => [
+        { UUID => $VOL_A, name => 'vm-100-a', size => 1, state => 'Available', labels => [@lbl], clusterId => $CID_A },
+        { UUID => $VOL_B, name => 'vm-100-b', size => 1, state => 'Deleting',  labels => [@lbl], clusterId => $CID_B },
+    ] } );
+    my $res = $class->list_images('s1', { lb_owner_id => 'node-a' }, undef, undef, {});
+    is_deeply( [ map { $_->{volid} } @$res ], [ "s1:vm-100-$VOL_A" ],
+        'list_images leaves out a volume in state Deleting (ICM shows it until its next refresh)' );
+}
+
 done_testing();
