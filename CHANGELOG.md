@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.6] - 2026-12-27
+
+Tech Preview of ICM support: `lb_api_host` can name Lightbits ICM instead of a single cluster, and one storage entry then serves disks on every cluster attached to it. This is a Tech Preview, not for production; see Known limitations below and README "Lightbits ICM as the API endpoint (Tech Preview)". The release also fixes a case in which a VM could be started on another volume's device; the fix applies with and without ICM, and it is the reason to upgrade for everyone. No change for existing storage entries: upgrade by re-running `scripts/install.sh` on each node. Coming from 1.0.1 or earlier, follow the 1.0.2 upgrade order (README "Upgrading to 1.0.2 (breaking change)").
+
+Validated on a 2-node Proxmox VE 9.3.1 cluster against two single-node LightOS 3.20.2 clusters and ICM v1.1.0: the unit suite (874 tests); the twelve existing live end-to-end suites against one cluster directly; and through ICM the new `t/e2e/icm_multicluster.sh` (start, resize, hot-add, snapshots, live migration both ways, full clone, cold start on the other node and destroy, with disks on both clusters and data compared at each step). Not covered through ICM: HA failover and an ICM outage while VMs run.
+
 ### Added
 
 - **Lightbits ICM as the API endpoint (Tech Preview, not for production).** `lb_api_host` can name ICM instead of a cluster. ICM places each new disk on one of the clusters attached to it and reports that cluster on the volume; the plugin looks up the subsystem NQN and discovery endpoints of that cluster for every volume and connects the host there, so one storage entry serves disks on several clusters. `lb_nvme_host` is now optional (not used through ICM), `lb_subsys_nqn` is ignored for ICM volumes, and the discovery-client seed of a storage entry can list several clusters, each dropped (and its NVMe connection closed) when the entry has no active disk left on it. The storage shows active while at least one attached cluster is connected. Validated on Proxmox VE 9.3.1 against ICM v1.1.0 with two single-node LightOS 3.20.2 clusters. README "Lightbits ICM as the API endpoint (Tech Preview)"; unit test `t/icm.t`; live test `t/e2e/icm_multicluster.sh`.
