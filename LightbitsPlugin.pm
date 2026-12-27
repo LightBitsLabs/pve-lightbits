@@ -804,7 +804,10 @@ sub _token_days_left {
     $b64 .= '=' x ((4 - length($b64) % 4) % 4);
     my $claims = eval { require MIME::Base64; decode_json(MIME::Base64::decode_base64($b64)) };
     return undef unless ref $claims eq 'HASH' && defined $claims->{exp} && $claims->{exp} =~ /^(\d+)(?:\.\d+)?$/;
-    return int(($1 - $PROBE_CLOCK->()) / 86400);
+    # Whole days, rounded down: a token that expired less than a day ago is
+    # -1 (expired), not 0 (which would read as "expires in 0 days").
+    require POSIX;
+    return POSIX::floor(($1 - $PROBE_CLOCK->()) / 86400);
 }
 sub _warn_token_expiry {
     my ($storeid, $scfg) = @_;

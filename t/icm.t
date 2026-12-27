@@ -195,6 +195,9 @@ is( $nqn, 'nqn.entry', 'empty clusterId counts as none (NQN read from the cluste
     my $days = \&{"${P}::_token_days_left"};
     is( $days->($jwt->(1_000_000 + 10 * 86400 + 5)), 10, 'days left read from the token' );
     is( $days->($jwt->(1_000_000 - 86400 * 2)), -2, 'expired token: negative' );
+    is( $days->($jwt->(1_000_000 - 1)), -1, 'expired a second ago: negative, not 0' );
+    is( $days->($jwt->(1_000_000 - 86399)), -1, 'expired just under a day ago: negative, not 0' );
+    is( $days->($jwt->(1_000_000 + 3600)), 0, 'an hour left: 0 days, not yet expired' );
     is( $days->('not-a-jwt'), undef, 'not a JWT: unknown' );
     is( $days->(join '.', 'a', encode_base64url('{"sub":"x"}'), 'c'), undef, 'no exp claim: unknown' );
 }
