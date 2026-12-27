@@ -373,6 +373,7 @@ Known limitations through ICM:
 - **No snapshot rollback.** ICM does not serve volume rollback. `qm rollback` is refused before the VM is stopped, with nothing changed. Snapshot create and delete work.
 - **No control over placement.** ICM picks the cluster for each new disk; a storage entry cannot be pinned to one cluster.
 - **One project.** Storage entries on other Lightbits projects cannot be used through ICM.
+- **Idle connections after a `discovery-client` restart.** `discovery-client` reconnects every cluster it remembers when it restarts, including one this node has no active disk on. The plugin drops a cluster's connection when the last disk on it is detached, so such a connection stays until a disk of that cluster is attached and detached on the node, or `nvme disconnect -n <subsystem NQN>` is run. It does not affect which device a disk is given.
 - **Second storage entry on the same ICM**: the check that refuses two entries sharing volumes recognises a shared API endpoint only; ICM has no cluster identity to compare.
 
 #### TLS verification for the API connection

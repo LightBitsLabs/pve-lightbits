@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Tech Preview of ICM support: `lb_api_host` can name Lightbits ICM instead of a single cluster, and one storage entry then serves disks on every cluster attached to it. This is a Tech Preview, not for production; see Known limitations below and README "Lightbits ICM as the API endpoint (Tech Preview)". The release also fixes a case in which a VM could be started on another volume's device; the fix applies with and without ICM, and it is the reason to upgrade for everyone. No change for existing storage entries: upgrade by re-running `scripts/install.sh` on each node. Coming from 1.0.1 or earlier, follow the 1.0.2 upgrade order (README "Upgrading to 1.0.2 (breaking change)").
 
-Validated on a 2-node Proxmox VE 9.3.1 cluster against two single-node LightOS 3.20.2 clusters and ICM v1.1.0: the unit suite (879 tests); the twelve existing live end-to-end suites against one cluster directly; and through ICM the new `t/e2e/icm_multicluster.sh` (start, resize, hot-add, snapshots, live migration both ways, full clone, cold start on the other node and destroy, with disks on both clusters and data compared at each step). Not covered through ICM: HA failover and an ICM outage while VMs run.
+Validated on a 2-node Proxmox VE 9.3.1 cluster against two single-node, and then two 3-node (replica 3), LightOS 3.20.2 clusters and ICM v1.1.0: the unit suite (879 tests); the twelve existing live end-to-end suites against one cluster directly; and through ICM the new `t/e2e/icm_multicluster.sh` (start, resize, hot-add, snapshots, live migration both ways, full clone, cold start on the other node and destroy, with disks on both clusters and data compared at each step). Not covered through ICM: HA failover and an ICM outage while VMs run.
 
 ### Added
 
@@ -29,6 +29,7 @@ Validated on a 2-node Proxmox VE 9.3.1 cluster against two single-node LightOS 3
 ### Known limitations
 
 - Through ICM (Tech Preview): no capacity figures (the storage shows 0 total, used and available), no snapshot rollback (`qm rollback` is refused before the VM is stopped), no control over which cluster a disk is created on, and only the one project ICM serves.
+- An idle NVMe connection can stay on a node after `discovery-client` is restarted. `discovery-client` remembers the clusters it has connected to and reconnects all of them when it restarts (a reboot, or the plugin's own restart of it when a connection does not appear in time), including a cluster this node has no active disk on. The plugin disconnects a cluster when the last disk on it is detached, so such a connection stays until a disk of that cluster is attached and detached on the node, or until `nvme disconnect -n <subsystem NQN>` is run. With one cluster per storage entry the next detach clears it; through ICM with several clusters it can stay longer. It does not affect which device a disk is given.
 
 ## [1.0.5] - 2026-11-18
 
