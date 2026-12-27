@@ -2137,10 +2137,16 @@ sub activate_volume {
 
     # Find the block device for this volume's NSID
     my $dev;
+    # A namespace with the right NSID but another volume's UUID is given a
+    # few seconds (the kernel may not have rescanned yet), then refused
+    # without sitting out the whole wait.
     local $UUID_MISMATCH;
+    my $mismatches = 0;
     for my $attempt (1..30) {
+        $UUID_MISMATCH = undef;
         $dev = _find_nvme_device($subsys_nqn, $nsid, $uuid);
-        last if $dev || $UUID_MISMATCH;
+        last if $dev;
+        last if $UUID_MISMATCH && ++$mismatches >= 5;
         sleep 1;
     }
     die "Refusing to attach volume $uuid: the device with its namespace ID "

@@ -38,7 +38,7 @@ VMID="${VMID:-9200}"
 VM2=$((VMID + 1)); VM3=$((VMID + 2))
 POLL="${ICM_POLL_SECONDS:-35}"   # ICM refreshes its view of the clusters about every 30 s
 LOCAL="$(hostname)"
-PEER="${PEER-$(pvecm nodes 2>/dev/null | awk 'NR>3 && $3 != "" && $3 != "'"$LOCAL"'" && $4 != "(local)" {print $3; exit}')}"
+PEER="${PEER-$(pvecm nodes 2>/dev/null | awk -v me="$LOCAL" '$1 ~ /^[0-9]+$/ && $3 != me {print $3; exit}')}"
 
 pass=0; fail=0
 ok()  { echo "PASS: $1"; pass=$((pass+1)); }
