@@ -14,6 +14,7 @@ use File::Path qw(make_path);
 use Digest::SHA qw(sha1_hex);
 use Socket ();
 use Time::Local qw(timegm);
+use Fcntl qw(:flock);
 use PVE::Tools qw(run_command file_set_contents file_read_firstline);
 
 # Overridable in tests.
@@ -918,15 +919,34 @@ sub _nudge_discovery_client {
 # through ICM the volumes of one storage entry are spread over several. The
 # lines already there for other subsystems are kept and the ones for
 # $subsys_nqn replaced.
+# Run $code holding an exclusive per-storage lock. Through ICM the seed of one
+# storage entry is read, changed and replaced per cluster, and Proxmox does
+# not serialize the activation of two VMs: without the lock, two tasks could
+# read the same contents and the later replace would drop the other's cluster.
+sub _with_dsc_lock {
+    my ($storeid, $code) = @_;
+    make_path($DSC_ROOT_DIR);
+    my $lock = "$DSC_ROOT_DIR/.lightbits-$storeid.lock";
+    open(my $fh, '>>', $lock) or die "Cannot open $lock: $!\n";
+    flock($fh, LOCK_EX) or die "Cannot lock $lock: $!\n";
+    my @r = eval { $code->() };
+    my $err = $@;
+    close($fh);
+    die $err if $err;
+    return wantarray ? @r : $r[0];
+}
+
 sub _write_dsc_conf {
     my ($storeid, $scfg, $host_nqn, $subsys_nqn, $eps) = @_;
-    my @lines;
     if ($eps) {
-        @lines = grep { !_dsc_line_is_for($_, $subsys_nqn) } _read_dsc_conf($storeid);
-        push @lines, map { "-t tcp -a $_->[0] -s $_->[1] -q $host_nqn -n $subsys_nqn" } @$eps;
-    } else {
-        @lines = _dsc_conf_lines($scfg, $host_nqn, $subsys_nqn);
+        return _with_dsc_lock($storeid, sub {
+            my @lines = grep { !_dsc_line_is_for($_, $subsys_nqn) } _read_dsc_conf($storeid);
+            push @lines, map { "-t tcp -a $_->[0] -s $_->[1] -q $host_nqn -n $subsys_nqn" } @$eps;
+            return unless @lines;
+            return _store_dsc_conf($storeid, @lines);
+        });
     }
+    my @lines = _dsc_conf_lines($scfg, $host_nqn, $subsys_nqn);
     return unless @lines;   # nothing configured in lb_nvme_host; nothing to seed
     return _store_dsc_conf($storeid, @lines);
 }
@@ -954,11 +974,13 @@ sub _read_dsc_conf {
 # is on any more. Removes the file with its last line.
 sub _dsc_conf_drop_nqn {
     my ($storeid, $subsys_nqn) = @_;
-    my @all = _read_dsc_conf($storeid) or return;
-    my @keep = grep { !_dsc_line_is_for($_, $subsys_nqn) } @all;
-    return if @keep == @all;
-    return _remove_dsc_conf($storeid) unless @keep;
-    return _store_dsc_conf($storeid, @keep);
+    return _with_dsc_lock($storeid, sub {
+        my @all = _read_dsc_conf($storeid) or return;
+        my @keep = grep { !_dsc_line_is_for($_, $subsys_nqn) } @all;
+        return if @keep == @all;
+        return _remove_dsc_conf($storeid) unless @keep;
+        return _store_dsc_conf($storeid, @keep);
+    });
 }
 
 sub _store_dsc_conf {
@@ -2159,7 +2181,10 @@ sub activate_volume {
         $UUID_MISMATCH = undef;
         $dev = _find_nvme_device($subsys_nqn, $nsid, $uuid);
         last if $dev;
-        last if $UUID_MISMATCH && ++$mismatches >= 5;
+        # Consecutive mismatches only: a probe that sees no namespace at all
+        # (it is being rescanned) starts the count again.
+        $mismatches = $UUID_MISMATCH ? $mismatches + 1 : 0;
+        last if $mismatches >= 5;
         sleep 1;
     }
     die "Refusing to attach volume $uuid: the device with its namespace ID "

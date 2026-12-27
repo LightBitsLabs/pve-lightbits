@@ -69,4 +69,22 @@ ns($MINE);
 is( $err, '', 'activation succeeds when the device carries the volume\'s own UUID' );
 is( readlink("$links/lb/$MINE"), "$devdir/nvme0n1", '  ...and links it' );
 
+# Mismatches count only while consecutive: four mismatching probes, one probe
+# that sees no namespace, one more mismatch, then the right device. The count
+# starts again after the empty probe, so the device is found on probe seven.
+unlink "$links/lb/$MINE";
+{
+    my @seq = ($OTHER, $OTHER, $OTHER, $OTHER, undef, $OTHER, $MINE);
+    my $real = \&PVE::Storage::Custom::LightbitsPlugin::_find_nvme_device;
+    no warnings 'redefine';
+    local *PVE::Storage::Custom::LightbitsPlugin::_find_nvme_device = sub {
+        my $u = shift @seq;
+        if (defined $u) { ns($u) } else { unlink "$sysblk/nvme0n1/nsid" }
+        return $real->(@_);
+    };
+    ($ok, $err) = activate();
+    is( $err, '', 'a probe without a namespace restarts the mismatch count' );
+    is( scalar @seq, 0, '  ...and the device is found on the seventh probe' );
+}
+
 done_testing();

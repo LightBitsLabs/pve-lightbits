@@ -193,7 +193,10 @@ for u in "$U1" "$U2"; do
     map_check_cmd "$u" "$(cluster_nqn "$(vol_cluster "$u")")" | on "$LOCAL" >/dev/null 2>&1 \
         || { echo "ABORT: mapping of $u not verified; not writing to its device." >&2; exit 1; }
 done
-for u in "$U1" "$U2"; do dd if=/dev/urandom of="$(link_of "$u")" bs=1M count=4 oflag=direct 2>/dev/null; done
+for u in "$U1" "$U2"; do
+    dd if=/dev/urandom of="$(link_of "$u")" bs=1M count=4 oflag=direct 2>/dev/null \
+        || { echo "ABORT: could not write to the device of $u." >&2; exit 1; }
+done
 M1="$(dev_md5 "$LOCAL" "$U1")"; M2="$(dev_md5 "$LOCAL" "$U2")"
 if [ -n "$M1" ] && [ -n "$M2" ] && [ "$M1" != "$M2" ]; then ok "distinct data written to both disks"; else bad "could not write distinct data"; fi
 
