@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Lightbits ICM as the API endpoint (Tech Preview, not for production).** `lb_api_host` can name ICM instead of a cluster. ICM places each new disk on one of the clusters attached to it and reports that cluster on the volume; the plugin looks up the subsystem NQN and discovery endpoints of that cluster for every volume and connects the host there, so one storage entry serves disks on several clusters. `lb_nvme_host` is now optional (not used through ICM), `lb_subsys_nqn` is ignored for ICM volumes, and the discovery-client seed of a storage entry can list several clusters, each dropped (and its NVMe connection closed) when the entry has no active disk left on it. The storage shows active while at least one attached cluster is connected. Validated on Proxmox VE 9.3.1 against ICM v1.1.0 with two single-node LightOS 3.20.2 clusters. README "Lightbits ICM as the API endpoint (Tech Preview)"; unit test `t/icm.t`; live test `t/e2e/icm_multicluster.sh`.
+- **Warning before the API token expires.** A VM start (and any other task that activates a disk) logs a warning in its task log once the storage's `lb_jwt` has fewer than 30 days left, or has expired.
+
+### Fixed
+
+- **A VM could be started on another volume's device.** The plugin matched a volume to its block device by subsystem NQN and namespace ID only. A namespace ID is unique inside one cluster, so a volume living on a different cluster than the one the host is connected to matched whichever unrelated volume had the same namespace ID there, and the guest was started on that volume's disk (reproduced with two clusters behind one ICM endpoint). The device's UUID, which LightOS sets to the volume UUID, must now match as well; a mismatch fails the activation with an error naming both volumes. No change against a single cluster.
+
+### Known limitations
+
+- Through ICM (Tech Preview): no capacity figures (the storage shows 0 total, used and available), no snapshot rollback (`qm rollback` is refused before the VM is stopped), no control over which cluster a disk is created on, and a deleted disk can stay in `pvesm list` for about 30 seconds.
+
 ## [1.0.5] - 2026-11-18
 
 Adds optional compression for new volumes, set per storage entry with `lb_compression`, and refuses two storage entries that would share the same volumes (same cluster, project and owner id), a configuration that could end in a VM's disk being freed. The check recognises the cluster by a common API endpoint or by asking it for its identity; when two entries have no endpoint in common and a cluster does not answer in time, the change is accepted with a warning that names the entries it could not check, so the check is a safeguard, not a guarantee. Also validated on the Proxmox storage API 17 (`libpve-storage-perl` 9.1.18) and on LightOS 3.22.1. No change for existing storage entries: upgrade by re-running `scripts/install.sh` on each node. Upgrade every node of a Proxmox VE cluster before setting `lb_compression`: a node on an earlier release ignores the option and drops it from `storage.cfg` on its next storage change. Coming from 1.0.1 or earlier, follow the 1.0.2 upgrade order (README "Upgrading to 1.0.2 (breaking change)").

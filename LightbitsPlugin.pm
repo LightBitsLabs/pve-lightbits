@@ -686,6 +686,11 @@ sub _get_existing {
     return $data;
 }
 
+# LightOS' NVMe-oF discovery service port, used for every lb_nvme_host entry
+# whatever I/O port that entry carries (fixed by convention; through ICM the
+# port comes with each discovery endpoint instead).
+my $DSC_DISCOVERY_PORT = 8009;
+
 sub _project    { return $_[0]->{lb_project} // 'default'; }
 sub _subsys_nqn {
     my ($scfg) = @_;
@@ -693,6 +698,115 @@ sub _subsys_nqn {
     my $data = _api($scfg, 'GET', '/api/v2/cluster');
     my $nqn = $data->{subsystemNQN} or die "Cannot determine subsystem NQN from cluster API\n";
     return $nqn;
+}
+
+# ── ICM (Tech Preview) ────────────────────────────────────────────────────────
+#
+# lb_api_host may name Lightbits ICM instead of a cluster. ICM serves the same
+# volume and snapshot calls for every cluster attached to it, decides itself
+# which cluster a new volume is created on, and reports that cluster in the
+# volume's clusterId field (a cluster's own API never sets it). So nothing
+# about the NVMe side can come from the storage entry: the subsystem NQN and
+# the discovery endpoints are looked up per volume, from the cluster that
+# holds it. ICM does not serve GET /api/v2/cluster (no single cluster to
+# describe), volume rollback, or capacity figures.
+
+# Per-process answer to "is this API endpoint ICM?", kept for $ICM_PROBE_TTL
+# seconds. Only asked where there is no volume at hand to tell (status, and a
+# deactivation whose device link is already gone).
+our %ICM_PROBE;
+our $ICM_PROBE_TTL = 600;
+
+sub _is_icm {
+    my ($scfg) = @_;
+    my $key = $scfg->{lb_api_host} // '';
+    my $hit = $ICM_PROBE{$key};
+    return $hit->[0] if $hit && $PROBE_CLOCK->() - $hit->[1] < $ICM_PROBE_TTL;
+    my $data = _api($scfg, 'GET', '/api/v2/version', undef, timeout => 5);
+    my $icm = (ref $data eq 'HASH' && ($data->{serviceType} // '') eq 'ICM') ? 1 : 0;
+    $ICM_PROBE{$key} = [$icm, $PROBE_CLOCK->()];
+    return $icm;
+}
+
+# The cluster a volume lives on when the API endpoint is ICM, else undef.
+sub _vol_cluster_id {
+    my ($vol) = @_;
+    my $id = ref $vol eq 'HASH' ? $vol->{clusterId} : undef;
+    return undef unless defined $id && !ref $id && $id =~ /^([0-9a-fA-F-]{8,64})$/;
+    return $1;
+}
+
+# ICM's record of one attached cluster.
+sub _icm_cluster {
+    my ($scfg, $cluster_id) = @_;
+    my $data = _api($scfg, 'GET', '/api/v2/clusters');
+    for my $c (@{ (ref $data eq 'HASH' ? $data->{clusters} : undef) // [] }) {
+        return $c if ref $c eq 'HASH' && lc($c->{id} // '') eq lc $cluster_id;
+    }
+    die "Cluster $cluster_id is not attached to ICM (" . ($scfg->{lb_api_host} // '') . ")\n";
+}
+
+# (subsystem NQN, discovery endpoints, cluster id) for a volume: where this
+# host has to connect to reach it. Through ICM both come from the cluster that
+# holds the volume; against a cluster they come from the storage entry as
+# before. Endpoints are [host, port] pairs.
+sub _vol_target {
+    my ($scfg, $vol) = @_;
+    my $cid = _vol_cluster_id($vol);
+    unless (defined $cid) {
+        my @eps = map { [ $_->[0], $DSC_DISCOVERY_PORT ] } _nvme_endpoints($scfg->{lb_nvme_host});
+        return (_subsys_nqn($scfg), \@eps, undef);
+    }
+    my $c = _icm_cluster($scfg, $cid);
+    my $nqn = (($c->{subsystemNqn} // '') =~ /^([A-Za-z0-9.:_-]+)$/) ? $1 : undef;
+    die "ICM reports no subsystem NQN for cluster $cid\n" unless $nqn;
+    my @eps;
+    for my $e (@{ ref $c->{discoveryEndpoints} eq 'ARRAY' ? $c->{discoveryEndpoints} : [] }) {
+        next if ref $e;
+        my ($ep) = _nvme_endpoints($e =~ /:\d+$|\]$/ || $e !~ /:/ ? $e : "[$e]") or next;
+        # A bare host parses to the I/O default; discovery has its own port.
+        $ep->[1] = $DSC_DISCOVERY_PORT unless $e =~ /:\d+$/;
+        push @eps, $ep if $ep->[0] =~ /^[A-Za-z0-9.:_-]+$/;
+    }
+    die "ICM reports no discovery endpoint for cluster $cid\n" unless @eps;
+    return ($nqn, \@eps, $cid);
+}
+
+# Storage status through ICM: active while at least one attached cluster is
+# connected. ICM does not report capacity, so the figures stay 0 (a known
+# limitation; see README).
+sub _icm_status {
+    my ($scfg) = @_;
+    my $data = _api($scfg, 'GET', '/api/v2/clusters', undef, timeout => 5);
+    my $up = grep {
+        ref $_ eq 'HASH' && ref $_->{clusterConnectionStatus} eq 'HASH'
+            && ($_->{clusterConnectionStatus}{accessConnectionStatus} // '') eq 'Connected'
+    } @{ (ref $data eq 'HASH' ? $data->{clusters} : undef) // [] };
+    return (0, 0, 0, $up ? 1 : 0);
+}
+
+# Warn, in the task log of the operation at hand, when the API token is about
+# to expire: nothing renews it, and an expired token stops every VM start.
+our $TOKEN_WARN_DAYS = 30;
+sub _token_days_left {
+    my ($jwt) = @_;
+    return undef unless defined $jwt && $jwt =~ /^[^.]+\.([A-Za-z0-9_-]+)\./;
+    my $b64 = $1;
+    $b64 =~ tr{-_}{+/};
+    $b64 .= '=' x ((4 - length($b64) % 4) % 4);
+    my $claims = eval { require MIME::Base64; decode_json(MIME::Base64::decode_base64($b64)) };
+    return undef unless ref $claims eq 'HASH' && defined $claims->{exp} && $claims->{exp} =~ /^(\d+)(?:\.\d+)?$/;
+    return int(($1 - $PROBE_CLOCK->()) / 86400);
+}
+sub _warn_token_expiry {
+    my ($storeid, $scfg) = @_;
+    return unless _in_pve_task();
+    my $days = _token_days_left($scfg->{lb_jwt});
+    return unless defined $days && $days < $TOKEN_WARN_DAYS;
+    warn "Lightbits storage '$storeid': the API token "
+        . ($days < 0 ? "has expired" : "expires in $days day(s)")
+        . ". Replace it with 'pvesm set $storeid --lb_jwt <token>'.\n";
+    return;
 }
 
 # ── NVMe-oF helpers ───────────────────────────────────────────────────────────
@@ -749,8 +863,6 @@ our $DSC_CONF_DIR = '/etc/discovery-client/discovery.d';
 # LightOS' NVMe-oF discovery service port. Fixed by convention (distinct from
 # the I/O port carried in lb_nvme_host) — every entry researched for this
 # plugin uses 8009, so it is not user-configurable.
-my $DSC_DISCOVERY_PORT = 8009;
-
 sub _dsc_conf_path {
     my ($storeid) = @_;
     return "$DSC_CONF_DIR/lightbits-$storeid.conf";
@@ -793,10 +905,57 @@ sub _nudge_discovery_client {
 # moved into place with rename(2), a single atomic filesystem operation, so
 # discovery-client (which watches $DSC_CONF_DIR via inotify) only ever observes
 # a complete file and never a partially-written one.
+#
+# With $eps ([host, port] discovery endpoints of the cluster that holds the
+# volume, see _vol_target) the file may have to carry more than one cluster:
+# through ICM the volumes of one storage entry are spread over several. The
+# lines already there for other subsystems are kept and the ones for
+# $subsys_nqn replaced.
 sub _write_dsc_conf {
-    my ($storeid, $scfg, $host_nqn, $subsys_nqn) = @_;
-    my @lines = _dsc_conf_lines($scfg, $host_nqn, $subsys_nqn);
+    my ($storeid, $scfg, $host_nqn, $subsys_nqn, $eps) = @_;
+    my @lines;
+    if ($eps) {
+        @lines = grep { !_dsc_line_is_for($_, $subsys_nqn) } _read_dsc_conf($storeid);
+        push @lines, map { "-t tcp -a $_->[0] -s $_->[1] -q $host_nqn -n $subsys_nqn" } @$eps;
+    } else {
+        @lines = _dsc_conf_lines($scfg, $host_nqn, $subsys_nqn);
+    }
     return unless @lines;   # nothing configured in lb_nvme_host; nothing to seed
+    return _store_dsc_conf($storeid, @lines);
+}
+
+sub _dsc_line_is_for {
+    my ($line, $subsys_nqn) = @_;
+    return $line =~ /(?:^|\s)-n\s+\Q$subsys_nqn\E(?:\s|$)/ ? 1 : 0;
+}
+
+# The lines of this storage's discovery-client config, empty when absent.
+sub _read_dsc_conf {
+    my ($storeid) = @_;
+    open(my $fh, '<', _dsc_conf_path($storeid)) or return ();
+    my @lines;
+    while (my $l = <$fh>) {
+        chomp $l;
+        push @lines, $1 if $l =~ /^(\S[ -~]*)$/;
+    }
+    close($fh);
+    return @lines;
+}
+
+# Drop one subsystem from this storage's discovery-client config, so that the
+# daemon does not reconnect a cluster none of this storage's active volumes
+# is on any more. Removes the file with its last line.
+sub _dsc_conf_drop_nqn {
+    my ($storeid, $subsys_nqn) = @_;
+    my @all = _read_dsc_conf($storeid) or return;
+    my @keep = grep { !_dsc_line_is_for($_, $subsys_nqn) } @all;
+    return if @keep == @all;
+    return _remove_dsc_conf($storeid) unless @keep;
+    return _store_dsc_conf($storeid, @keep);
+}
+
+sub _store_dsc_conf {
+    my ($storeid, @lines) = @_;
 
     make_path($DSC_ROOT_DIR);
     make_path($DSC_CONF_DIR);
@@ -859,13 +1018,42 @@ sub _ns_subsysnqn {
 
 # True if the /sys/block namespace entry $ns is exactly the (subsystem NQN,
 # nsid) namespace we are looking for.
+#
+# A namespace ID is only unique inside one cluster. When $uuid is given, the
+# UUID the kernel reports for the namespace must be that volume's UUID as
+# well (LightOS sets the namespace UUID to the volume UUID). Without this a
+# volume that lives on another cluster than the one this host is connected to
+# would match whatever unrelated volume holds the same namespace ID here, and
+# the guest would be started on somebody else's disk (seen live 2026-12-23
+# with two clusters behind one API endpoint). A kernel that does not expose
+# the attribute, or an all-zero value, is not treated as a mismatch.
+our $UUID_MISMATCH;   # [ns, uuid found] of the last namespace refused for its UUID
 sub _ns_matches {
-    my ($ns, $subsys_nqn, $nsid) = @_;
+    my ($ns, $subsys_nqn, $nsid, $uuid) = @_;
     my $nqn = _ns_subsysnqn($ns);
     return 0 unless defined $nqn && $nqn eq $subsys_nqn;
     my $found = _read_sysfs("$SYS_BLOCK/$ns/nsid");
     return 0 unless defined $found && $found =~ /^(\d+)$/;
-    return $1 == $nsid ? 1 : 0;
+    return 0 unless $1 == $nsid;
+    if (defined $uuid) {
+        my $have = _ns_uuid($ns);
+        if (defined $have && $have ne lc $uuid) {
+            $UUID_MISMATCH = [$ns, $have];
+            return 0;
+        }
+    }
+    return 1;
+}
+
+# UUID of a /sys/block namespace entry in lower case, or undef when the kernel
+# does not report one.
+sub _ns_uuid {
+    my ($ns) = @_;
+    my $v = _read_sysfs("$SYS_BLOCK/$ns/uuid");
+    return undef unless defined $v && $v =~ /^([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$/;
+    my $u = lc $1;
+    return undef if $u eq '00000000-0000-0000-0000-000000000000';
+    return $u;
 }
 
 # Resolve the namespace HEAD block device for a (subsystem NQN, nsid) pair.
@@ -882,7 +1070,7 @@ sub _ns_matches {
 # We therefore enumerate /sys/block, consider only head entries (no "c<P>"
 # segment), and match the namespace by its subsystem NQN and nsid.
 sub _find_nvme_device {
-    my ($subsys_nqn, $nsid) = @_;
+    my ($subsys_nqn, $nsid, $uuid) = @_;
     return undef unless -d $SYS_BLOCK;
     opendir(my $dh, $SYS_BLOCK) or return undef;
     for my $entry (readdir $dh) {
@@ -890,7 +1078,7 @@ sub _find_nvme_device {
         # form is skipped. Capture to untaint (the CI runs perl -T).
         next unless $entry =~ /^(nvme\d+n\d+)$/;
         my $ns = $1;
-        next unless _ns_matches($ns, $subsys_nqn, $nsid);
+        next unless _ns_matches($ns, $subsys_nqn, $nsid, $uuid);
 
         my $dev = _dev_path($ns);
         return $dev if _is_block($dev);
@@ -922,12 +1110,12 @@ sub _symlink_ns {
 # hand), and a link that now resolves to another volume's device would be
 # reported as success and hand QEMU the wrong disk. Two sysfs reads, no API call.
 sub _symlink_is_current {
-    my ($link, $subsys_nqn, $nsid) = @_;
+    my ($link, $subsys_nqn, $nsid, $uuid) = @_;
     # _is_block (not a bare -b) so tests can drive this with a fake /dev; both
     # follow the symlink, so this is the same check in production.
     return 0 unless _is_block($link);
     my $ns = _symlink_ns($link) or return 0;
-    return _ns_matches($ns, $subsys_nqn, $nsid);
+    return _ns_matches($ns, $subsys_nqn, $nsid, $uuid);
 }
 
 sub _symlink_path {
@@ -1250,7 +1438,9 @@ sub options {
         # does with 'password'). A storage without one fails clearly in _api.
         lb_jwt        => { optional => 1 },
         lb_project    => { optional => 1 },
-        lb_nvme_host  => {},
+        # Needed against a cluster; unused through ICM, which reports each
+        # cluster's discovery endpoints itself.
+        lb_nvme_host  => { optional => 1 },
         lb_subsys_nqn => { fixed => 1, optional => 1 },
         lb_owner_id   => { optional => 1 },
         lb_replica_count => { optional => 1 },
@@ -1271,9 +1461,22 @@ sub status {
     my ($class, $storeid, $scfg, $cache) = @_;
     $scfg = _with_jwt($scfg, $storeid);
 
-    my $data = eval { _api($scfg, 'GET', '/api/v2/cluster', undef, timeout => 5) };
-    if ($@) {
+    # Known to be ICM: one call, and no failing GET /api/v2/cluster every poll.
+    my $cached = $ICM_PROBE{ $scfg->{lb_api_host} // '' };
+    if ($cached && $cached->[0] && $PROBE_CLOCK->() - $cached->[1] < $ICM_PROBE_TTL) {
+        my @st = eval { _icm_status($scfg) };
+        return @st unless $@;
         warn "Lightbits storage '$storeid' is unreachable: $@";
+        return (0, 0, 0, 0);
+    }
+
+    my $data = eval { _api($scfg, 'GET', '/api/v2/cluster', undef, timeout => 5) };
+    if (my $err = $@) {
+        # ICM does not serve this call. Ask what the endpoint is before
+        # declaring the storage unreachable.
+        my @st = eval { _is_icm($scfg) ? _icm_status($scfg) : () };
+        return @st if @st;
+        warn "Lightbits storage '$storeid' is unreachable: $err";
         return (0, 0, 0, 0);
     }
 
@@ -1870,8 +2073,9 @@ sub activate_volume {
     # keyed on the volname-derived link name (the UUID, or the cloud-init name).
     my $uuid       = _resolve_existing_uuid($scfg, $volname);
     my $project    = _project($scfg);
-    my $subsys_nqn = _subsys_nqn($scfg);
     my $link       = _symlink_path($storeid, _link_name($volname));
+
+    _warn_token_expiry($storeid, $scfg);
 
     # Fetch volume metadata. This runs before the "already active" check below
     # because that check needs the nsid to tell a still-valid symlink from one
@@ -1880,6 +2084,10 @@ sub activate_volume {
     # a foreign volume named by volid must be refused before anything is sent.
     my $vol = _owned_existing_volume($scfg, $project, $uuid, 'activate', $volname);
     my $nsid = $vol->{nsid} or die "Cannot determine NSID for volume $uuid\n";
+
+    # Where the volume is reachable: the storage entry's cluster, or through
+    # ICM the cluster that holds this volume.
+    my ($subsys_nqn, $dsc_eps, $cluster_id) = _vol_target($scfg, $vol);
 
     # Grant this host access before waiting for its device: alloc_image only
     # ACLs the creating host, so a volume activated on a different host
@@ -1892,7 +2100,7 @@ sub activate_volume {
 
     # Already mapped on this node, and the link still points at this volume's
     # namespace: nothing to do.
-    return 1 if _symlink_is_current($link, $subsys_nqn, $nsid);
+    return 1 if _symlink_is_current($link, $subsys_nqn, $nsid, $uuid);
 
     # Otherwise any link present is stale (dangling, or now resolving to some
     # other namespace). Drop it so the symlink() below can recreate it.
@@ -1905,7 +2113,7 @@ sub activate_volume {
     # multi-node cluster (a single connection can land on a non-optimized path,
     # leaving the namespace inaccessible) — and keeps that current as nodes are
     # added later, unlike a one-shot connect loop.
-    _write_dsc_conf($storeid, $scfg, _host_nqn(), $subsys_nqn);
+    _write_dsc_conf($storeid, $scfg, _host_nqn(), $subsys_nqn, $cluster_id ? $dsc_eps : undef);
 
     # Wait for a path to the subsystem to come up. discovery-client is supposed
     # to pick the (re)written config up via inotify, but after a full teardown
@@ -1929,11 +2137,17 @@ sub activate_volume {
 
     # Find the block device for this volume's NSID
     my $dev;
+    local $UUID_MISMATCH;
     for my $attempt (1..30) {
-        $dev = _find_nvme_device($subsys_nqn, $nsid);
-        last if $dev;
+        $dev = _find_nvme_device($subsys_nqn, $nsid, $uuid);
+        last if $dev || $UUID_MISMATCH;
         sleep 1;
     }
+    die "Refusing to attach volume $uuid: the device with its namespace ID "
+        . "($nsid) in subsystem $subsys_nqn is /dev/$UUID_MISMATCH->[0], which "
+        . "belongs to another volume ($UUID_MISMATCH->[1]). The volume is "
+        . "probably on a different cluster than the one this storage connects to.\n"
+        if !$dev && $UUID_MISMATCH;
     die "Block device for volume $uuid (nsid=$nsid) did not appear. Check that "
         . "discovery-client is installed and running (systemctl status "
         . "discovery-client) and that " . _dsc_conf_path($storeid) . " exists; "
@@ -1947,7 +2161,7 @@ sub activate_volume {
     # now points at the right namespace. Treat that as success.
     unless (symlink($dev, $link)) {
         my $err = $!;
-        return 1 if _symlink_is_current($link, $subsys_nqn, $nsid);
+        return 1 if _symlink_is_current($link, $subsys_nqn, $nsid, $uuid);
         die "Cannot create symlink $link -> $dev: $err\n";
     }
 
@@ -1960,6 +2174,17 @@ sub activate_volume {
 sub _nqn_still_in_use {
     my ($subsys_nqn) = @_;
     for my $l (glob("$SYMLINK_DIR/*/*")) {
+        my $ns = _symlink_ns($l) or next;
+        my $nqn = _ns_subsysnqn($ns);
+        return 1 if defined $nqn && $nqn eq $subsys_nqn;
+    }
+    return 0;
+}
+
+# True if a volume symlink of this storeid still maps the given subsystem.
+sub _storeid_maps_nqn {
+    my ($storeid, $subsys_nqn) = @_;
+    for my $l (glob("$SYMLINK_DIR/$storeid/*")) {
         my $ns = _symlink_ns($l) or next;
         my $nqn = _ns_subsysnqn($ns);
         return 1 if defined $nqn && $nqn eq $subsys_nqn;
@@ -1983,8 +2208,26 @@ sub deactivate_volume {
     my ($class, $storeid, $scfg, $volname, $snapname, $cache) = @_;
     $scfg = _with_jwt($scfg, $storeid);
 
-    my $subsys_nqn = _subsys_nqn($scfg);
     my $link       = _symlink_path($storeid, _link_name($volname));
+
+    # The subsystem this volume is mapped from, read from its own device link
+    # while that still exists: through ICM it differs per volume, and it needs
+    # no API call. Without a link fall back to the storage entry's cluster;
+    # through ICM there is none, and nothing left here to disconnect either.
+    my $subsys_nqn;
+    if (my $ns = _symlink_ns($link)) {
+        my $nqn = _ns_subsysnqn($ns);
+        $subsys_nqn = $1 if defined $nqn && $nqn =~ /^([A-Za-z0-9.:_-]+)$/;
+    }
+    if (!defined $subsys_nqn) {
+        $subsys_nqn = eval { _subsys_nqn($scfg) };
+        if (my $err = $@) {
+            die $err unless eval { _is_icm($scfg) };
+            unlink $link if -l $link;
+            _remove_dsc_conf($storeid) unless _storeid_still_in_use($storeid);
+            return 1;
+        }
+    }
 
     unlink $link if -l $link;
 
@@ -1993,7 +2236,14 @@ sub deactivate_volume {
     # same cluster/subsystem — that sharing is exactly what the subsystem-wide
     # disconnect below still has to respect, but this storage's own seed file
     # has no reason to wait on an unrelated storage's activity.
-    _remove_dsc_conf($storeid) unless _storeid_still_in_use($storeid);
+    if (_storeid_still_in_use($storeid)) {
+        # Through ICM the seed can list several clusters: drop the one this
+        # storage no longer has an active volume on.
+        _dsc_conf_drop_nqn($storeid, $subsys_nqn)
+            unless _storeid_maps_nqn($storeid, $subsys_nqn);
+    } else {
+        _remove_dsc_conf($storeid);
+    }
 
     # Disconnect only when no volume of ANY storage on this host still maps
     # this subsystem — checked from local symlinks, not the API. `nvme
@@ -2222,6 +2472,12 @@ sub volume_rollback_is_possible {
 
     my $vol   = _get_existing($scfg, "/api/v2/volumes/$vol_uuid?projectName=$project",
         "Volume $vol_uuid");
+    # ICM does not serve volume rollback. Refuse here, where Proxmox asks
+    # before it stops and locks the guest, instead of failing afterwards.
+    die "cannot roll back '$volname' to snapshot '$snap': snapshot rollback is not "
+        . "available when lb_api_host is Lightbits ICM (ICM does not serve volume "
+        . "rollback). Nothing was changed.\n"
+        if defined _vol_cluster_id($vol);
     my $sd    = _get_existing($scfg, "/api/v2/projects/$project/snapshots/$snap_uuid",
         "Snapshot '$snap' ($snap_uuid)");
     my $vsize = int($vol->{size} // 0);
