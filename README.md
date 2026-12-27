@@ -372,7 +372,7 @@ Known limitations through ICM:
 - **No capacity figures.** ICM does not report capacity, so the storage shows as active with 0 total, used and available. Disks can be created regardless.
 - **No snapshot rollback.** ICM does not serve volume rollback. `qm rollback` is refused before the VM is stopped, with nothing changed. Snapshot create and delete work.
 - **No control over placement.** ICM picks the cluster for each new disk; a storage entry cannot be pinned to one cluster.
-- **Listings lag.** ICM refreshes its view of the clusters about every 30 seconds, so a deleted disk can stay in `pvesm list` for that long.
+- **One project.** Storage entries on other Lightbits projects cannot be used through ICM.
 - **Second storage entry on the same ICM**: the check that refuses two entries sharing volumes recognises a shared API endpoint only; ICM has no cluster identity to compare.
 
 #### TLS verification for the API connection

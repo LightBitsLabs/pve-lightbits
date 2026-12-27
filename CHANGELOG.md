@@ -12,13 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Lightbits ICM as the API endpoint (Tech Preview, not for production).** `lb_api_host` can name ICM instead of a cluster. ICM places each new disk on one of the clusters attached to it and reports that cluster on the volume; the plugin looks up the subsystem NQN and discovery endpoints of that cluster for every volume and connects the host there, so one storage entry serves disks on several clusters. `lb_nvme_host` is now optional (not used through ICM), `lb_subsys_nqn` is ignored for ICM volumes, and the discovery-client seed of a storage entry can list several clusters, each dropped (and its NVMe connection closed) when the entry has no active disk left on it. The storage shows active while at least one attached cluster is connected. Validated on Proxmox VE 9.3.1 against ICM v1.1.0 with two single-node LightOS 3.20.2 clusters. README "Lightbits ICM as the API endpoint (Tech Preview)"; unit test `t/icm.t`; live test `t/e2e/icm_multicluster.sh`.
 - **Warning before the API token expires.** A VM start (and any other task that activates a disk) logs a warning in its task log once the storage's `lb_jwt` has fewer than 30 days left, or has expired.
 
+### Changed
+
+- **A volume being deleted is no longer listed.** `pvesm list` and the GUI leave out volumes in state `Deleting`. A cluster drops such a volume from its listing within moments; ICM keeps reporting it until its next refresh (about 30 seconds), during which Proxmox still showed the disk.
+
 ### Fixed
 
 - **A VM could be started on another volume's device.** The plugin matched a volume to its block device by subsystem NQN and namespace ID only. A namespace ID is unique inside one cluster, so a volume living on a different cluster than the one the host is connected to matched whichever unrelated volume had the same namespace ID there, and the guest was started on that volume's disk (reproduced with two clusters behind one ICM endpoint). The device's UUID, which LightOS sets to the volume UUID, must now match as well; a mismatch fails the activation with an error naming both volumes. No change against a single cluster.
 
 ### Known limitations
 
-- Through ICM (Tech Preview): no capacity figures (the storage shows 0 total, used and available), no snapshot rollback (`qm rollback` is refused before the VM is stopped), no control over which cluster a disk is created on, and a deleted disk can stay in `pvesm list` for about 30 seconds.
+- Through ICM (Tech Preview): no capacity figures (the storage shows 0 total, used and available), no snapshot rollback (`qm rollback` is refused before the VM is stopped), no control over which cluster a disk is created on, and only the one project ICM serves.
 
 ## [1.0.5] - 2026-11-18
 
